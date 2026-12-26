@@ -28,6 +28,12 @@ class GPMoE:
         [centroid - window_width/2, centroid + window_width/2].
     partition_feature : Union[str, int]
         Column name (str) or column index (int) of the feature to partition on.
+    domain : tuple of (float, float), optional
+        (lower, upper) bounds of the partition feature in raw (unscaled) units.
+        Centroids are placed evenly across this range, so test points anywhere
+        within the domain are covered by at least one expert. If None, the
+        centroid range is set to the training data's feature min/max, which
+        can leave out-of-sample test points uncovered.
     kernel : Kernel
         sklearn kernel object passed directly to each GaussianProcessRegressor.
         The same kernel definition is used for all windows.
@@ -46,9 +52,10 @@ class GPMoE:
         window_width         : float,
         partition_feature    : Union[str, int],
         kernel               : Kernel,
-        n_restarts_optimizer : int   = 5,
-        normalize_y          : bool  = True,
-        verbose              : bool  = True,
+        n_restarts_optimizer : int            = 5,
+        normalize_y          : bool           = True,
+        verbose              : bool           = True,
+        domain               : Optional[tuple] = None,
     ):
         self.n_experts             = n_experts
         self.window_width          = window_width
@@ -57,6 +64,7 @@ class GPMoE:
         self.n_restarts_optimizer  = n_restarts_optimizer
         self.normalize_y           = normalize_y
         self.verbose               = verbose
+        self.domain                = domain
 
         # Set during fit
         self.scaler_              : Optional[StandardScaler] = None
@@ -221,8 +229,14 @@ class GPMoE:
         feat_std                  = self.scaler_.scale_[self.feature_idx_]
         self.window_width_scaled_ = self.window_width / feat_std
 
-        feat_vals              = self._get_partition_values(X_scaled)
-        feat_min, feat_max     = feat_vals.min(), feat_vals.max()
+        feat_vals = self._get_partition_values(X_scaled)
+
+        if self.domain is not None:
+            feat_mean = self.scaler_.mean_[self.feature_idx_]
+            feat_min  = (self.domain[0] - feat_mean) / feat_std
+            feat_max  = (self.domain[1] - feat_mean) / feat_std
+        else:
+            feat_min, feat_max = feat_vals.min(), feat_vals.max()
 
         self.centroids_          = self._compute_centroids(feat_min, feat_max)
         self.interior_centroids_ = self.centroids_[1:-1]
