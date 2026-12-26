@@ -23,20 +23,25 @@ class GPMoE:
         training, so exactly n_experts GPs are fitted at interior centroid
         positions.
     window_width : float
-        Width of each expert's region in the raw (unscaled) units of the
-        partition feature. A point is assigned to an expert if it falls within
+        Width of each expert's region in units of the partition feature as
+        passed in X. A point is assigned to an expert if it falls within
         [centroid - window_width/2, centroid + window_width/2].
     partition_feature : Union[str, int]
         Column name (str) or column index (int) of the feature to partition on.
     domain : tuple of (float, float), optional
-        (lower, upper) bounds of the partition feature in raw (unscaled) units.
-        Centroids are placed evenly across this range, so test points anywhere
-        within the domain are covered by at least one expert. If None, the
-        centroid range is set to the training data's feature min/max, which
-        can leave out-of-sample test points uncovered.
+        (lower, upper) bounds of the partition feature in units of the
+        partition feature as passed in X. Centroids are placed evenly across
+        this range, so test points anywhere within the domain are covered by
+        at least one expert. If None, the centroid range is set to the
+        training data's feature min/max, which can leave out-of-sample test
+        points uncovered.
     kernel : Kernel
         sklearn kernel object passed directly to each GaussianProcessRegressor.
-        The same kernel definition is used for all windows.
+        The same kernel definition is used for all experts.
+    sigma_frac : float, optional (default=1/3)
+        Gaussian std of the POU weights as a fraction of the truncation radius,
+        where the radius is fixed at half the window width. Following GPSat,
+        1/3 places ~99% of the Gaussian mass inside the radius.
     n_restarts_optimizer : int, optional (default=5)
         Number of optimizer restarts for hyperparameter fitting in each local GP.
     normalize_y : bool, optional (default=True)
@@ -56,7 +61,11 @@ class GPMoE:
         normalize_y          : bool           = True,
         verbose              : bool           = True,
         domain               : Optional[tuple] = None,
+        sigma_frac           : float          = 1/3,
     ):
+        if sigma_frac <= 0:
+            raise ValueError(f"sigma_frac must be > 0, got {sigma_frac}")
+
         self.n_experts             = n_experts
         self.window_width          = window_width
         self.partition_feature     = partition_feature
@@ -65,6 +74,7 @@ class GPMoE:
         self.normalize_y           = normalize_y
         self.verbose               = verbose
         self.domain                = domain
+        self.sigma_frac            = sigma_frac
 
         # Set during fit
         self.scaler_              : Optional[StandardScaler] = None
@@ -103,7 +113,7 @@ class GPMoE:
         """
         Validate that expert windows provide full, gap-free coverage of the domain.
 
-        All comparisons are in normalized feature units. Raises ValueError if:
+        All comparisons are in standardized (StandardScaler) units. Raises ValueError if:
           - Expert 0's window does not reach feat_min (lower bound uncovered)
           - Expert n_experts-1's window does not reach feat_max (upper bound uncovered)
           - Any adjacent pair of experts has a gap between their windows
@@ -115,7 +125,7 @@ class GPMoE:
         if lower_edge > feat_min + tol:
             raise ValueError(
                 f"Expert 0's window (lower edge {lower_edge:.4f}) does not reach "
-                f"the domain lower bound ({feat_min:.4f}) in normalized feature units. "
+                f"the domain lower bound ({feat_min:.4f}) in standardized (StandardScaler) units. "
                 f"Decrease n_experts or increase window_width."
             )
 
@@ -123,7 +133,7 @@ class GPMoE:
         if upper_edge < feat_max - tol:
             raise ValueError(
                 f"Expert {self.n_experts - 1}'s window (upper edge {upper_edge:.4f}) does not "
-                f"reach the domain upper bound ({feat_max:.4f}) in normalized feature units. "
+                f"reach the domain upper bound ({feat_max:.4f}) in standardized (StandardScaler) units. "
                 f"Decrease n_experts or increase window_width."
             )
 
@@ -134,7 +144,7 @@ class GPMoE:
                 raise ValueError(
                     f"Gap between Expert {e} and Expert {e + 1}: "
                     f"right edge {right_edge:.4f} < left edge {left_edge:.4f} "
-                    f"in normalized feature units. "
+                    f"in standardized (StandardScaler) units. "
                     f"Decrease n_experts or increase window_width."
                 )
 
@@ -142,9 +152,8 @@ class GPMoE:
         """
         Raise ValueError if any partition-feature value falls outside self.domain.
 
-        Operates on raw (unscaled) values so that unit mismatches — e.g. passing
-        raw inputs when the domain was specified in normalized units — are caught
-        immediately rather than producing silent NaNs downstream.
+        Operates on values in the original units of X so that unit mismatches
+        are caught immediately rather than producing silent NaNs downstream.
 
         Parameters
         ----------
@@ -212,39 +221,31 @@ class GPMoE:
     def _partition_of_unity_weights(
         self,
         dists  : np.ndarray,
-        radius : Optional[float] = None,
-        sigma  : Optional[float] = None,
+        radius : float,
+        sigma  : float,
     ) -> np.ndarray:
         """
         Compute partition-of-unity weights using truncated Gaussian densities
         centered at each interior centroid, following GPSat section 1.4.1.
         Distances are computed along the partition feature only (1D).
-    
+
         Parameters
         ----------
         dists : np.ndarray, shape (n_points, n_experts)
             Absolute distances from each test point to each expert's centroid
             along the partition feature (already computed by _compute_distances).
-        radius : float, optional
-            Truncation radius in normalized feature units. Points beyond this
-            distance from an expert's centroid receive zero weight for that expert.
-            Defaults to window_width_scaled_ / 2.
-        sigma : float, optional
+        radius : float
+            Truncation radius in standardized (StandardScaler) units. Points
+            beyond this distance receive zero weight for that expert.
+        sigma : float
             Standard deviation of the truncated Gaussian density.
-            Defaults to radius / 3, following GPSat recommendation that
-            ~99% of mass falls inside the radius.
-    
+
         Returns
         -------
         weights : np.ndarray, shape (n_points, n_experts)
             Each row sums to 1.
         """
-        if radius is None:
-            radius = self.window_width_scaled_ / 2.0
-        if sigma is None:
-            sigma = radius / 3.0
-    
-        # evaluate Gaussian PDF at each distance — shape (n_points, n_windows)
+        # evaluate Gaussian PDF at each distance — shape (n_points, n_experts)
         weights = norm.pdf(dists, loc=0.0, scale=sigma)
     
         # hard truncation: zero weight outside radius
@@ -253,7 +254,7 @@ class GPMoE:
         # normalize rows to sum to 1
         row_sums = weights.sum(axis=1, keepdims=True)
     
-        # guard against test points outside all windows (all weights zero)
+        # guard against test points outside all experts (all weights zero)
         row_sums = np.where(row_sums == 0.0, 1.0, row_sums)
     
         return weights / row_sums
@@ -316,7 +317,7 @@ class GPMoE:
 
         if self.verbose:
             print(f"Partition feature : '{self.feature_col_}' (index {self.feature_idx_})")
-            print(f"Expert width      : {self.window_width_scaled_:.4f} (normalized scale)")
+            print(f"Expert width      : {self.window_width_scaled_:.4f} (standardized units)")
             print(f"\nTraining points per expert:")
 
         self.gp_models_ = []
@@ -350,8 +351,7 @@ class GPMoE:
         self,
         X          : Union[pd.DataFrame, np.ndarray],
         return_std : bool            = False,
-        radius     : Optional[float] = None,
-        sigma      : Optional[float] = None,
+        sigma_frac : Optional[float] = None,
     ) -> Union[np.ndarray, tuple]:
         """
         Predict at new locations using partition-of-unity (POU) weighting.
@@ -362,11 +362,10 @@ class GPMoE:
             Test input features.
         return_std : bool, optional (default=False)
             If True, also return posterior standard deviation.
-        radius : float, optional
-            Truncation radius in normalized feature units. Defaults to half
-            the expert width (window_width_scaled_ / 2).
-        sigma : float, optional
-            Gaussian std for POU weights. Defaults to radius / 3.
+        sigma_frac : float, optional
+            Override for the POU Gaussian std as a fraction of the truncation
+            radius. If None, uses self.sigma_frac. Allows comparing different
+            sigma_frac values on a single fitted model without refitting.
 
         Returns
         -------
@@ -389,7 +388,11 @@ class GPMoE:
         X_scaled            = self.scaler_.transform(X_arr)
         partition_feat_vals = self._get_partition_values(X_scaled)
         dists               = self._compute_distances(partition_feat_vals)
-        weights             = self._partition_of_unity_weights(dists, radius, sigma)
+
+        frac   = sigma_frac if sigma_frac is not None else self.sigma_frac
+        radius = self.window_width_scaled_ / 2.0
+        sigma  = frac * radius
+        weights = self._partition_of_unity_weights(dists, radius, sigma)
 
         return self._predict_pou(X_scaled, partition_feat_vals, weights, return_std)
 
@@ -437,8 +440,9 @@ class GPMoE:
 
     def score(
         self,
-        X : Union[pd.DataFrame, np.ndarray],
-        Z : np.ndarray,
+        X          : Union[pd.DataFrame, np.ndarray],
+        Z          : np.ndarray,
+        sigma_frac : Optional[float] = None,
     ) -> float:
         """
         R² score on validation data.
@@ -449,21 +453,24 @@ class GPMoE:
             Validation input features.
         Z : np.ndarray
             Validation targets.
+        sigma_frac : float, optional
+            Override for POU sigma_frac, passed through to predict().
 
         Returns
         -------
         r2 : float
         """
         Z_arr  = np.array(Z, dtype=np.float64).squeeze()
-        Z_pred = self.predict(X)
+        Z_pred = self.predict(X, sigma_frac=sigma_frac)
         ss_res = ((Z_arr - Z_pred) ** 2).sum()
         ss_tot = ((Z_arr - Z_arr.mean()) ** 2).sum()
         return 1.0 - ss_res / ss_tot
 
     def mse(
         self,
-        X : Union[pd.DataFrame, np.ndarray],
-        Z : np.ndarray,
+        X          : Union[pd.DataFrame, np.ndarray],
+        Z          : np.ndarray,
+        sigma_frac : Optional[float] = None,
     ) -> float:
         """
         Mean Squared Error on validation data.
@@ -474,20 +481,23 @@ class GPMoE:
             Validation input features.
         Z : np.ndarray
             Validation targets.
+        sigma_frac : float, optional
+            Override for POU sigma_frac, passed through to predict().
 
         Returns
         -------
         mse : float
         """
         Z_arr  = np.array(Z, dtype=np.float64).squeeze()
-        Z_pred = self.predict(X)
+        Z_pred = self.predict(X, sigma_frac=sigma_frac)
         return np.mean((Z_arr - Z_pred) ** 2)
 
 
     def crps(
         self,
-        X : Union[pd.DataFrame, np.ndarray],
-        Z : np.ndarray,
+        X          : Union[pd.DataFrame, np.ndarray],
+        Z          : np.ndarray,
+        sigma_frac : Optional[float] = None,
     ) -> float:
         """
         Mean Continuous Ranked Probability Score on validation data.
@@ -499,13 +509,15 @@ class GPMoE:
             Validation input features.
         Z : np.ndarray
             Validation targets.
+        sigma_frac : float, optional
+            Override for POU sigma_frac, passed through to predict().
 
         Returns
         -------
         crps : float
         """
         Z_arr        = np.array(Z, dtype=np.float64).squeeze()
-        mu, sigma    = self.predict(X, return_std=True)
+        mu, sigma    = self.predict(X, return_std=True, sigma_frac=sigma_frac)
     
         # standardized anomaly
         z            = (Z_arr - mu) / (sigma + 1e-12)
