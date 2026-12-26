@@ -177,7 +177,8 @@ class GPMoE:
 
         outside_mask = (dists == 1e9).all(axis=1)
         if self.verbose and outside_mask.any():
-            print(f"Warning: {outside_mask.sum()} test points fall outside all windows.")
+            print(f"Warning: {outside_mask.sum()} test points fall outside all expert windows; "
+                  f"predictions for these points will be NaN.")
 
         return dists
 
@@ -382,6 +383,8 @@ class GPMoE:
             all_means[assignments_here, w] = mu
             all_stdev[assignments_here, w] = sigma_gp
 
+        outside_mask = ~(weights > 0).any(axis=1)
+
         all_means[np.isnan(all_means)] = 0
         all_stdev[np.isnan(all_stdev)] = 0
 
@@ -389,6 +392,9 @@ class GPMoE:
         combined_var  = (
             weights * (all_stdev**2 + (all_means - combined_mean[:, None]) ** 2)
         ).sum(axis=1)
+
+        combined_mean[outside_mask] = np.nan
+        combined_var[outside_mask]  = np.nan
 
         if return_std:
             return combined_mean, np.sqrt(combined_var)
