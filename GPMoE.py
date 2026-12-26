@@ -138,6 +138,32 @@ class GPMoE:
                     f"Decrease n_experts or increase window_width."
                 )
 
+    def _check_domain(self, X_arr: np.ndarray, context: str) -> None:
+        """
+        Raise ValueError if any partition-feature value falls outside self.domain.
+
+        Operates on raw (unscaled) values so that unit mismatches — e.g. passing
+        raw inputs when the domain was specified in normalized units — are caught
+        immediately rather than producing silent NaNs downstream.
+
+        Parameters
+        ----------
+        X_arr : np.ndarray, shape (n_points, n_features)
+            Raw (unscaled) input array.
+        context : str
+            'fit' or 'predict', used in the error message.
+        """
+        feat_raw   = X_arr[:, self.feature_idx_]
+        lo, hi     = self.domain
+        out_of_bounds = (feat_raw < lo) | (feat_raw > hi)
+        if out_of_bounds.any():
+            n_bad = out_of_bounds.sum()
+            raise ValueError(
+                f"{context}(): {n_bad} point(s) have partition feature "
+                f"'{self.feature_col_}' outside the domain [{lo}, {hi}]. "
+                f"Check that inputs are in the same units as `domain`."
+            )
+
     def _assign_points(self, feat_vals: np.ndarray) -> List[np.ndarray]:
         """
         Assign points to experts based on window_width_scaled_.
@@ -263,6 +289,9 @@ class GPMoE:
 
         self.feature_idx_, self.feature_col_ = self._resolve_feature_idx(X)
 
+        if self.domain is not None:
+            self._check_domain(X_arr, "fit")
+
         self.scaler_ = StandardScaler()
         X_scaled     = self.scaler_.fit_transform(X_arr)
 
@@ -353,6 +382,9 @@ class GPMoE:
             X_arr = X.values.astype(np.float64)
         else:
             X_arr = np.array(X, dtype=np.float64)
+
+        if self.domain is not None:
+            self._check_domain(X_arr, "predict")
 
         X_scaled            = self.scaler_.transform(X_arr)
         partition_feat_vals = self._get_partition_values(X_scaled)
