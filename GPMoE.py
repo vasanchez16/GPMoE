@@ -377,7 +377,9 @@ class GPMoE:
         all_stdev = np.full((n_test, len(self.gp_models_)), np.nan)
 
         for w, gp in enumerate(self.gp_models_):
-            assignments_here               = test_assignments[w]
+            assignments_here = test_assignments[w]
+            if not assignments_here.any():
+                continue
             X_subset                       = X_scaled[assignments_here]
             mu, sigma_gp                   = gp.predict(X_subset, return_std=True)
             all_means[assignments_here, w] = mu
