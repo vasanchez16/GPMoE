@@ -11,20 +11,20 @@ class GPMoE:
     """
     A mixture of local Gaussian Processes partitioned along a single feature axis.
 
-    Windows are defined by evenly spaced centroids along the chosen feature.
-    Overlapping windows are controlled by `window_width`. Predictions combine
+    Experts are defined by evenly spaced centroids along the chosen feature.
+    Overlapping experts are controlled by `window_width`. Predictions combine
     local GP outputs via partition-of-unity (POU) weighting using truncated
     Gaussian densities, following GPSat section 1.4.1.
 
     Parameters
     ----------
-    n_windows : int
-        Number of windows (centroids) to partition the feature range into.
-        Boundary centroids are excluded from GP training, so the effective
-        number of GPs is n_windows, placed at interior centroid positions.
+    n_experts : int
+        Number of local GP experts. Boundary centroids are excluded from GP
+        training, so exactly n_experts GPs are fitted at interior centroid
+        positions.
     window_width : float
-        Width of each window in the raw (unscaled) units of the partition feature.
-        A point is assigned to a window if it falls within
+        Width of each expert's region in the raw (unscaled) units of the
+        partition feature. A point is assigned to an expert if it falls within
         [centroid - window_width/2, centroid + window_width/2].
     partition_feature : Union[str, int]
         Column name (str) or column index (int) of the feature to partition on.
@@ -42,7 +42,7 @@ class GPMoE:
 
     def __init__(
         self,
-        n_windows            : int,
+        n_experts            : int,
         window_width         : float,
         partition_feature    : Union[str, int],
         kernel               : Kernel,
@@ -50,7 +50,7 @@ class GPMoE:
         normalize_y          : bool  = True,
         verbose              : bool  = True,
     ):
-        self.n_windows             = n_windows
+        self.n_experts             = n_experts
         self.window_width          = window_width
         self.partition_feature     = partition_feature
         self.kernel                = kernel
@@ -86,16 +86,16 @@ class GPMoE:
 
     def _compute_centroids(self, feat_min: float, feat_max: float) -> np.ndarray:
         """
-        Evenly space n_windows + 2 centroids across the feature range.
+        Evenly space n_experts + 2 centroids across the feature range.
         The first and last are boundary sentinels excluded from GP training.
         """
-        return np.linspace(feat_min, feat_max, self.n_windows + 2)
+        return np.linspace(feat_min, feat_max, self.n_experts + 2)
 
     def _assign_points(self, feat_vals: np.ndarray) -> List[np.ndarray]:
         """
-        Assign points to windows based on window_width_scaled_.
-        A point is included in window w if it falls within
-        [centroid_w - half_width, centroid_w + half_width].
+        Assign points to experts based on window_width_scaled_.
+        A point is assigned to expert e if it falls within
+        [centroid_e - half_width, centroid_e + half_width].
 
         Parameters
         ----------
@@ -104,7 +104,7 @@ class GPMoE:
 
         Returns
         -------
-        assignments : list of bool arrays, length n_windows
+        assignments : list of bool arrays, length n_experts
             Each entry is a boolean mask of shape (n_points,).
         """
         assignments = []
@@ -115,8 +115,8 @@ class GPMoE:
 
     def _compute_distances(self, partition_feat_vals: np.ndarray) -> np.ndarray:
         """
-        Compute distances from each test point to each interior centroid.
-        Points outside their window are set to 1e9.
+        Compute distances from each test point to each expert's centroid.
+        Points outside the expert's region are set to 1e9.
 
         Parameters
         ----------
@@ -124,7 +124,7 @@ class GPMoE:
 
         Returns
         -------
-        dists : np.ndarray, shape (n_test, n_windows)
+        dists : np.ndarray, shape (n_test, n_experts)
         """
         dists = np.abs(partition_feat_vals[:, None] - self.interior_centroids_[None, :])
         dists[dists > (self.window_width_scaled_ / 2)] = 1e9
@@ -148,12 +148,12 @@ class GPMoE:
     
         Parameters
         ----------
-        dists : np.ndarray, shape (n_points, n_windows)
-            Absolute distances from each test point to each interior centroid
+        dists : np.ndarray, shape (n_points, n_experts)
+            Absolute distances from each test point to each expert's centroid
             along the partition feature (already computed by _compute_distances).
         radius : float, optional
             Truncation radius in normalized feature units. Points beyond this
-            distance from a centroid receive zero weight for that expert.
+            distance from an expert's centroid receive zero weight for that expert.
             Defaults to window_width_scaled_ / 2.
         sigma : float, optional
             Standard deviation of the truncated Gaussian density.
@@ -162,7 +162,7 @@ class GPMoE:
     
         Returns
         -------
-        weights : np.ndarray, shape (n_points, n_windows)
+        weights : np.ndarray, shape (n_points, n_experts)
             Each row sums to 1.
         """
         if radius is None:
@@ -231,21 +231,21 @@ class GPMoE:
 
         if self.verbose:
             print(f"Partition feature : '{self.feature_col_}' (index {self.feature_idx_})")
-            print(f"Window width      : {self.window_width_scaled_:.4f} (normalized scale)")
-            print(f"\nTraining points per window:")
+            print(f"Expert width      : {self.window_width_scaled_:.4f} (normalized scale)")
+            print(f"\nTraining points per expert:")
 
         self.gp_models_ = []
-        for w in range(self.n_windows):
+        for w in range(self.n_experts):
             idx = assignments[w]
             n_w = idx.sum()
 
             if self.verbose:
-                print(f"  Window {w} (centroid={self.interior_centroids_[w]:.3f}): {n_w} points")
+                print(f"  Expert {w} (centroid={self.interior_centroids_[w]:.3f}): {n_w} points")
 
             if n_w == 0:
                 raise ValueError(
-                    f"Window {w} has no training points. "
-                    f"Try reducing n_windows or increasing window_width."
+                    f"Expert {w} has no training points. "
+                    f"Try reducing n_experts or increasing window_width."
                 )
 
             gp = GaussianProcessRegressor(
@@ -278,8 +278,8 @@ class GPMoE:
         return_std : bool, optional (default=False)
             If True, also return posterior standard deviation.
         radius : float, optional
-            Truncation radius in normalized feature units. Defaults to
-            window_width_scaled_ / 2.
+            Truncation radius in normalized feature units. Defaults to half
+            the expert width (window_width_scaled_ / 2).
         sigma : float, optional
             Gaussian std for POU weights. Defaults to radius / 3.
 
