@@ -99,6 +99,44 @@ class GPMoE:
         """
         return np.linspace(feat_min, feat_max, self.n_experts + 2)
 
+    def _check_coverage(self, feat_min: float, feat_max: float) -> None:
+        """
+        Validate that expert windows provide full, gap-free coverage of the domain.
+
+        All comparisons are in normalized feature units. Raises ValueError if:
+          - Expert 0's window does not reach feat_min (lower bound uncovered)
+          - Expert n_experts-1's window does not reach feat_max (upper bound uncovered)
+          - Any adjacent pair of experts has a gap between their windows
+        """
+        half = self.window_width_scaled_ / 2.0
+
+        lower_edge = self.interior_centroids_[0] - half
+        if lower_edge > feat_min:
+            raise ValueError(
+                f"Expert 0's window (lower edge {lower_edge:.4f}) does not reach "
+                f"the domain lower bound ({feat_min:.4f}) in normalized feature units. "
+                f"Decrease n_experts or increase window_width."
+            )
+
+        upper_edge = self.interior_centroids_[-1] + half
+        if upper_edge < feat_max:
+            raise ValueError(
+                f"Expert {self.n_experts - 1}'s window (upper edge {upper_edge:.4f}) does not "
+                f"reach the domain upper bound ({feat_max:.4f}) in normalized feature units. "
+                f"Decrease n_experts or increase window_width."
+            )
+
+        for e in range(self.n_experts - 1):
+            right_edge = self.interior_centroids_[e]     + half
+            left_edge  = self.interior_centroids_[e + 1] - half
+            if right_edge < left_edge:
+                raise ValueError(
+                    f"Gap between Expert {e} and Expert {e + 1}: "
+                    f"right edge {right_edge:.4f} < left edge {left_edge:.4f} "
+                    f"in normalized feature units. "
+                    f"Decrease n_experts or increase window_width."
+                )
+
     def _assign_points(self, feat_vals: np.ndarray) -> List[np.ndarray]:
         """
         Assign points to experts based on window_width_scaled_.
@@ -240,6 +278,8 @@ class GPMoE:
 
         self.centroids_          = self._compute_centroids(feat_min, feat_max)
         self.interior_centroids_ = self.centroids_[1:-1]
+
+        self._check_coverage(feat_min, feat_max)
 
         assignments = self._assign_points(feat_vals)
 
