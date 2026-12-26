@@ -412,31 +412,34 @@ class GPMoE:
         test_assignments = self._assign_points(partition_feat_vals)
 
         all_means = np.full((n_test, len(self.gp_models_)), np.nan)
-        all_stdev = np.full((n_test, len(self.gp_models_)), np.nan)
+        if return_std:
+            all_stdev = np.full((n_test, len(self.gp_models_)), np.nan)
 
         for w, gp in enumerate(self.gp_models_):
             assignments_here = test_assignments[w]
             if not assignments_here.any():
                 continue
-            X_subset                       = X_scaled[assignments_here]
-            mu, sigma_gp                   = gp.predict(X_subset, return_std=True)
+            X_subset = X_scaled[assignments_here]
+            if return_std:
+                mu, sigma_gp                   = gp.predict(X_subset, return_std=True)
+                all_stdev[assignments_here, w] = sigma_gp
+            else:
+                mu = gp.predict(X_subset, return_std=False)
             all_means[assignments_here, w] = mu
-            all_stdev[assignments_here, w] = sigma_gp
 
         outside_mask = ~(weights > 0).any(axis=1)
 
         all_means[np.isnan(all_means)] = 0
-        all_stdev[np.isnan(all_stdev)] = 0
 
         combined_mean = (weights * all_means).sum(axis=1)
-        combined_var  = (
-            weights * (all_stdev**2 + (all_means - combined_mean[:, None]) ** 2)
-        ).sum(axis=1)
-
         combined_mean[outside_mask] = np.nan
-        combined_var[outside_mask]  = np.nan
 
         if return_std:
+            all_stdev[np.isnan(all_stdev)] = 0
+            combined_var = (
+                weights * (all_stdev**2 + (all_means - combined_mean[:, None]) ** 2)
+            ).sum(axis=1)
+            combined_var[outside_mask] = np.nan
             return combined_mean, np.sqrt(combined_var)
         return combined_mean
 
