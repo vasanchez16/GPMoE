@@ -66,6 +66,7 @@ class GPMoE:
         if sigma_frac <= 0:
             raise ValueError(f"sigma_frac must be > 0, got {sigma_frac}")
 
+        self._tol                  = 1e-9
         self.n_experts             = n_experts
         self.window_width          = window_width
         self.partition_feature     = partition_feature
@@ -119,10 +120,9 @@ class GPMoE:
           - Any adjacent pair of experts has a gap between their windows
         """
         half = self.window_width_scaled_ / 2.0
-        tol  = 1e-9
 
         lower_edge = self.interior_centroids_[0] - half
-        if lower_edge > feat_min + tol:
+        if lower_edge > feat_min + self._tol:
             raise ValueError(
                 f"Expert 0's window (lower edge {lower_edge:.4f}) does not reach "
                 f"the domain lower bound ({feat_min:.4f}) in standardized (StandardScaler) units. "
@@ -130,7 +130,7 @@ class GPMoE:
             )
 
         upper_edge = self.interior_centroids_[-1] + half
-        if upper_edge < feat_max - tol:
+        if upper_edge < feat_max - self._tol:
             raise ValueError(
                 f"Expert {self.n_experts - 1}'s window (upper edge {upper_edge:.4f}) does not "
                 f"reach the domain upper bound ({feat_max:.4f}) in standardized (StandardScaler) units. "
@@ -140,7 +140,7 @@ class GPMoE:
         for e in range(self.n_experts - 1):
             right_edge = self.interior_centroids_[e]     + half
             left_edge  = self.interior_centroids_[e + 1] - half
-            if right_edge < left_edge - tol:
+            if right_edge < left_edge - self._tol:
                 raise ValueError(
                     f"Gap between Expert {e} and Expert {e + 1}: "
                     f"right edge {right_edge:.4f} < left edge {left_edge:.4f} "
@@ -191,7 +191,7 @@ class GPMoE:
         """
         assignments = []
         for c in self.interior_centroids_:
-            in_window = np.abs(feat_vals - c) <= self.window_width_scaled_ / 2.0
+            in_window = np.abs(feat_vals - c) <= self.window_width_scaled_ / 2.0 + self._tol
             assignments.append(in_window)
         return assignments
 
@@ -209,7 +209,7 @@ class GPMoE:
         dists : np.ndarray, shape (n_test, n_experts)
         """
         dists = np.abs(partition_feat_vals[:, None] - self.interior_centroids_[None, :])
-        dists[dists > (self.window_width_scaled_ / 2)] = 1e9
+        dists[dists > self.window_width_scaled_ / 2 + self._tol] = 1e9
 
         outside_mask = (dists == 1e9).all(axis=1)
         if self.verbose and outside_mask.any():
@@ -249,7 +249,7 @@ class GPMoE:
         weights = norm.pdf(dists, loc=0.0, scale=sigma)
     
         # hard truncation: zero weight outside radius
-        weights[dists > radius] = 0.0
+        weights[dists > radius + self._tol] = 0.0
     
         # normalize rows to sum to 1
         row_sums = weights.sum(axis=1, keepdims=True)
