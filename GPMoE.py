@@ -28,6 +28,9 @@ class GPMoE:
         [centroid - window_width/2, centroid + window_width/2].
     partition_feature : Union[str, int]
         Column name (str) or column index (int) of the feature to partition on.
+    kernel : Kernel
+        sklearn kernel object passed directly to each GaussianProcessRegressor.
+        The same kernel definition is used for all experts.
     domain : tuple of (float, float), optional
         (lower, upper) bounds of the partition feature in units of the
         partition feature as passed in X. Centroids are placed evenly across
@@ -35,9 +38,6 @@ class GPMoE:
         at least one expert. If None, the centroid range is set to the
         training data's feature min/max, which can leave out-of-sample test
         points uncovered.
-    kernel : Kernel
-        sklearn kernel object passed directly to each GaussianProcessRegressor.
-        The same kernel definition is used for all experts.
     sigma_frac : float, optional (default=1/3)
         Gaussian std of the POU weights as a fraction of the truncation radius,
         where the radius is fixed at half the window width. Following GPSat,
@@ -267,7 +267,7 @@ class GPMoE:
         Z : np.ndarray,
     ) -> "GPMoE":
         """
-        Fit local GPs on partitioned windows.
+        Fit local GPs on partitioned experts.
 
         Parameters
         ----------
@@ -389,7 +389,9 @@ class GPMoE:
         partition_feat_vals = self._get_partition_values(X_scaled)
         dists               = self._compute_distances(partition_feat_vals)
 
-        frac   = sigma_frac if sigma_frac is not None else self.sigma_frac
+        frac = sigma_frac if sigma_frac is not None else self.sigma_frac
+        if frac <= 0:
+            raise ValueError(f"sigma_frac must be > 0, got {frac}")
         radius = self.window_width_scaled_ / 2.0
         sigma  = frac * radius
         weights = self._partition_of_unity_weights(dists, radius, sigma)
@@ -491,7 +493,6 @@ class GPMoE:
         Z_arr  = np.array(Z, dtype=np.float64).squeeze()
         Z_pred = self.predict(X, sigma_frac=sigma_frac)
         return np.mean((Z_arr - Z_pred) ** 2)
-
 
     def crps(
         self,
